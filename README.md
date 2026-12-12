@@ -35,3 +35,6 @@ npm run build
 ## Ограничения
 
 Сборка Windows и проверка нативных вызовов не были выполнены в среде разработки; Actions предназначен для первой сборки. JS проверен синтаксически. Не реализованы: независимые окна-виджеты поверх настоящего рабочего стола, трэй и автозапуск, отдельные библиотеки на одном экране, импорт рабочего стола, системный музыкальный плеер, смена системных ICO и обоев, резервные копии, горячие клавиши и многомониторность. Ничего из этого не требуется для проверки базовой библиотеки. Приложение не изменяет Explorer, системные ярлыки и файлы.
+
+## Alpha 0.3
+Native desktop surface, tray and optional startup, batch import from Desktop/Start Menu/Steam, category and live-folder panels (right-click for settings), JSON backup and named PNG/JPG/WebP icon packs. Steam discovery uses local app manifests. Windows shell integration remains experimental; no original files are moved or deleted.

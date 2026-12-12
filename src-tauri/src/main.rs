@@ -46,6 +46,10 @@ async fn open_target(target: String) -> Result<(), String> {
             if !matches!(u.scheme(), "https"|"http") || u.host_str().is_none() { return Err("Разрешены только HTTP(S)-сайты".into()); }
             return open::that(u.as_str()).map_err(|e| format!("Не удалось открыть сайт: {e}"));
         }
+        if let Some(id) = t.strip_prefix("steam://rungameid/") {
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) { return Err("Некорректный ID игры Steam".into()); }
+            return open::that(t).map_err(|e| e.to_string());
+        }
         let p = Path::new(t);
         if !p.is_absolute() || !p.exists() { return Err("Путь не найден. Проверьте ярлык в настройках.".into()); }
         open::that(p).map_err(|e| format!("Не удалось открыть объект: {e}"))
@@ -144,6 +148,90 @@ fn set_startup(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
     if enabled { app.autolaunch().enable() } else { app.autolaunch().disable() }.map_err(|e| e.to_string())
 }
 
+fn walk_shortcuts(root: &Path, depth: usize, out: &mut Vec<Entry>) {
+    if depth > 7 || out.len() >= 2000 { return; }
+    if let Ok(items) = fs::read_dir(root) {
+        for f in items.flatten() {
+            if out.len() >= 2000 { break; }
+            let p = f.path();
+            let Ok(kind) = f.file_type() else { continue };
+            if kind.is_dir() { walk_shortcuts(&p, depth+1, out); }
+            else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url")) {
+                if let Some(e) = entry(p) { out.push(e); }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn discover_apps() -> Result<Vec<Entry>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut out = Vec::new();
+        for var in ["APPDATA", "ProgramData"] {
+            if let Some(p) = std::env::var_os(var) {
+                walk_shortcuts(&std::path::PathBuf::from(p).join("Microsoft").join("Windows").join("Start Menu").join("Programs"),0,&mut out);
+            }
+        }
+        out.sort_by_key(|e| e.name.to_lowercase());
+        out
+    }).await.map_err(|e| e.to_string())
+}
+
+fn vdf_pair(line: &str) -> Option<(&str,&str)> {
+    let mut parts = line.split('"');
+    parts.next()?; let key=parts.next()?; parts.next()?; let value=parts.next()?;
+    Some((key,value))
+}
+
+#[tauri::command]
+async fn discover_steam() -> Result<Vec<Entry>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut roots = Vec::new();
+        #[cfg(target_os = "windows")]
+        {
+            use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+            if let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey(r"Software\Valve\Steam") {
+                if let Ok(p) = key.get_value::<String,_>("SteamPath") { roots.push(std::path::PathBuf::from(p)); }
+            }
+        }
+        if let Some(p) = std::env::var_os("ProgramFiles(x86)") { roots.push(std::path::PathBuf::from(p).join("Steam")); }
+        let mut libraries = roots.clone();
+        for root in roots {
+            if let Ok(vdf) = fs::read_to_string(root.join("steamapps").join("libraryfolders.vdf")) {
+                for (k,v) in vdf.lines().filter_map(vdf_pair) {
+                    if k == "path" { libraries.push(std::path::PathBuf::from(v.replace(r"\\", r"\"))); }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for lib in libraries {
+            let Ok(files) = fs::read_dir(lib.join("steamapps")) else { continue };
+            for f in files.flatten().take(5000) {
+                let p = f.path();
+                let n = f.file_name(); let n = n.to_string_lossy();
+                if !n.starts_with("appmanifest_") || !n.ends_with(".acf") { continue; }
+                let id = &n[12..n.len()-4];
+                if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) || seen.contains(id) { continue; }
+                let Ok(acf) = fs::read_to_string(p) else { continue };
+                let Some((_,name)) = acf.lines().filter_map(vdf_pair).find(|(k,_)| *k=="name") else { continue };
+                seen.insert(id.to_owned());
+                out.push(Entry { name:name.to_owned(), path:format!("steam://rungameid/{id}"), directory:false });
+            }
+        }
+        out.sort_by_key(|e| e.name.to_lowercase()); out
+    }).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_backup(contents: String) -> Result<bool, String> {
+    if contents.len() > 25 * 1024 * 1024 { return Err("Резервная копия слишком большая".into()); }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(p) = rfd::FileDialog::new().set_file_name("Sora-Desktop-backup.json").add_filter("JSON", &["json"]).save_file() else { return Ok(false); };
+        fs::write(p, contents).map_err(|e| e.to_string())?; Ok(true)
+    }).await.map_err(|e| e.to_string())?
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -176,7 +264,7 @@ fn main() {
                 api.prevent_close(); let _ = window.hide();
             }
         })
-        .invoke_handler(tauri::generate_handler![pick_target, list_folder, open_target, open_recycle_bin, import_desktop, pick_many, inspect_paths, desktop_regions, startup_status, set_startup])
+        .invoke_handler(tauri::generate_handler![pick_target, list_folder, open_target, open_recycle_bin, import_desktop, pick_many, inspect_paths, desktop_regions, startup_status, set_startup, discover_apps, discover_steam, save_backup])
         .run(tauri::generate_context!())
         .expect("Sora Desktop failed to start");
 }
