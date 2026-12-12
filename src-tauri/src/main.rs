@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
+use tauri::{Manager, menu::{Menu, MenuItem}, tray::TrayIconBuilder};
+use tauri_plugin_autostart::ManagerExt;
 use std::{fs, path::Path};
 
 #[derive(Serialize)]
@@ -58,9 +60,123 @@ fn open_recycle_bin() -> Result<(), String> {
     { Err("Корзина доступна только в Windows".into()) }
 }
 
+fn entry(path: std::path::PathBuf) -> Option<Entry> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    if name.eq_ignore_ascii_case("desktop.ini") || name.starts_with('.') { return None; }
+    Some(Entry { name, directory: path.is_dir(), path: path.to_string_lossy().into_owned() })
+}
+
+#[tauri::command]
+async fn import_desktop() -> Result<Vec<Entry>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut roots = Vec::new();
+        if let Some(p) = dirs::desktop_dir() { roots.push(p); }
+        if let Some(p) = std::env::var_os("PUBLIC") { roots.push(std::path::PathBuf::from(p).join("Desktop")); }
+        let mut out = Vec::new();
+        for root in roots {
+            if let Ok(items) = fs::read_dir(root) {
+                for f in items.flatten().take(2000) {
+                    if let Some(e) = entry(f.path()) { out.push(e); }
+                }
+            }
+        }
+        out.sort_by(|a,b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        out.dedup_by(|a,b| a.path.eq_ignore_ascii_case(&b.path));
+        out
+    }).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_many(folders: bool) -> Result<Vec<Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let dialog = rfd::FileDialog::new();
+        let paths = if folders { dialog.pick_folders() } else { dialog.pick_files() };
+        paths.unwrap_or_default().into_iter().filter_map(entry).collect()
+    }).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_paths(paths: Vec<String>) -> Result<Vec<Entry>, String> {
+    tauri::async_runtime::spawn_blocking(move || paths.into_iter().take(2000)
+        .map(std::path::PathBuf::from).filter(|p| p.is_absolute() && p.exists())
+        .filter_map(entry).collect()).await.map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct RegionRect { x: i32, y: i32, w: i32, h: i32, radius: i32 }
+
+#[tauri::command]
+fn desktop_regions(window: tauri::WebviewWindow, rects: Vec<RegionRect>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::{Foundation::{POINT, RECT}, Graphics::Gdi::{CreateRectRgn, CreateRoundRectRgn, CombineRgn, DeleteObject, RGN_OR, ClientToScreen, SetWindowRgn}, UI::WindowsAndMessaging::GetWindowRect};
+        let hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as windows_sys::Win32::Foundation::HWND;
+        unsafe {
+            let mut wr: RECT = std::mem::zeroed();
+            let mut origin = POINT { x: 0, y: 0 };
+            if GetWindowRect(hwnd, &mut wr) == 0 || ClientToScreen(hwnd, &mut origin) == 0 { return Err("Не удалось определить границы рабочего стола".into()); }
+            let ox = origin.x - wr.left;
+            let oy = origin.y - wr.top;
+            let region = CreateRectRgn(0,0,0,0);
+            if region.is_null() { return Err("Не удалось создать область виджетов".into()); }
+            for r in rects.into_iter().take(32) {
+                if r.w <= 0 || r.h <= 0 { continue; }
+                let x = r.x.saturating_add(ox);
+                let y = r.y.saturating_add(oy);
+                let part = if r.radius > 0 { CreateRoundRectRgn(x,y,x.saturating_add(r.w),y.saturating_add(r.h),r.radius,r.radius) } else { CreateRectRgn(x,y,x.saturating_add(r.w),y.saturating_add(r.h)) };
+                if !part.is_null() { CombineRgn(region, region, part, RGN_OR); DeleteObject(part); }
+            }
+            if SetWindowRgn(hwnd, region, 1) == 0 { DeleteObject(region); return Err("Не удалось применить области виджетов".into()); }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    { let _ = (window, rects); }
+    Ok(())
+}
+
+#[tauri::command]
+fn startup_status(app: tauri::AppHandle) -> Result<bool, String> {
+    app.autolaunch().is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_startup(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    if enabled { app.autolaunch().enable() } else { app.autolaunch().disable() }.map_err(|e| e.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![pick_target, list_folder, open_target, open_recycle_bin])
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(w) = app.get_webview_window("main") { let _ = w.unminimize(); let _ = w.show(); }
+        }))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .setup(|app| {
+            let show = MenuItem::with_id(app, "show", "Показать виджеты", true, None::<&str>)?;
+            let hide = MenuItem::with_id(app, "hide", "Скрыть виджеты", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
+            let mut tray = TrayIconBuilder::new().menu(&menu).tooltip("Sora Desktop");
+            if let Some(icon) = app.default_window_icon() { tray = tray.icon(icon.clone()); }
+            tray.on_menu_event(|app, e| match e.id.as_ref() {
+                "show" => { if let Some(w) = app.get_webview_window("main") { let _ = w.unminimize(); let _ = w.show(); } },
+                "hide" => { if let Some(w) = app.get_webview_window("main") { let _ = w.hide(); } },
+                "quit" => app.exit(0),
+                _ => {}
+            }).build(app)?;
+            if let Ok(dir) = app.path().app_config_dir() {
+                let marker = dir.join("desktop-mode-initialized");
+                if !marker.exists() && fs::create_dir_all(&dir).is_ok() {
+                    if app.autolaunch().enable().is_ok() { let _ = fs::write(marker, "1"); }
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close(); let _ = window.hide();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![pick_target, list_folder, open_target, open_recycle_bin, import_desktop, pick_many, inspect_paths, desktop_regions, startup_status, set_startup])
         .run(tauri::generate_context!())
         .expect("Sora Desktop failed to start");
 }

@@ -1,0 +1,10 @@
+{
+  "identifier": "desktop",
+  "description": "Local desktop widgets",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:event:default"
+  ]
+}
